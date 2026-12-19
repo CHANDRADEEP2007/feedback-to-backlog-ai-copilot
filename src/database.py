@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import re
+import uuid
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -54,6 +57,14 @@ class BacklogDatabase:
                     jira_url TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS release_reviews (
+                    backlog_id INTEGER PRIMARY KEY REFERENCES backlog(id) ON DELETE CASCADE,
+                    review_id TEXT NOT NULL UNIQUE,
+                    release TEXT NOT NULL,
+                    accepted INTEGER CHECK(accepted IN (0,1)),
+                    edit_seconds REAL CHECK(edit_seconds >= 0),
+                    recorded_at TEXT
                 );
                 CREATE TABLE IF NOT EXISTS feedback_sources (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -259,8 +270,11 @@ class BacklogDatabase:
             return list(connection.execute(sql, params))
 
     def create_backlog_item(
-        self, feedback, rice, row: Mapping[str, object], batch_id: str | None = None
+        self, feedback, rice, row: Mapping[str, object], batch_id: str | None = None,
+        *, release: str = ""
     ) -> int:
+        if release and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}", release):
+            raise ValueError("Invalid release ID")
         now = utc_now()
         source_hash = self.source_hash(row)
         with self.connect() as connection:
@@ -280,9 +294,41 @@ class BacklogDatabase:
                 ),
             )
             backlog_id = int(cursor.lastrowid)
+            if release:
+                connection.execute(
+                    "INSERT INTO release_reviews(backlog_id, review_id, release) VALUES (?, ?, ?)",
+                    (backlog_id, uuid.uuid4().hex, release),
+                )
             self._insert_source(connection, backlog_id, source_hash, row, now)
             self._record_score(connection, backlog_id, rice, "created", batch_id, now)
             return backlog_id
+
+    def pending_release(self, backlog_id: int) -> str | None:
+        with self.connect() as connection:
+            row = connection.execute(
+                "SELECT release FROM release_reviews WHERE backlog_id=? AND accepted IS NULL",
+                (backlog_id,),
+            ).fetchone()
+            return row["release"] if row else None
+
+    def review_extraction(self, backlog_id: int, accepted: bool, edit_seconds: float) -> None:
+        if type(accepted) is not bool or not math.isfinite(edit_seconds) or edit_seconds < 0:
+            raise ValueError("Invalid review")
+        with self.connect() as connection:
+            result = connection.execute(
+                """UPDATE release_reviews SET accepted=?, edit_seconds=?, recorded_at=?
+                   WHERE backlog_id=? AND accepted IS NULL""",
+                (accepted, edit_seconds, utc_now(), backlog_id),
+            )
+            if result.rowcount != 1:
+                raise ValueError("Already reviewed or no tracked release")
+
+    def review_events(self):
+        with self.connect() as connection:
+            return connection.execute(
+                """SELECT release, review_id, accepted, edit_seconds, recorded_at
+                   FROM release_reviews WHERE accepted IS NOT NULL ORDER BY recorded_at"""
+            ).fetchall()
 
     def add_duplicate_source(
         self, backlog_id: int, row: Mapping[str, object], rice, match,
