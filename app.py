@@ -587,6 +587,25 @@ with backlog_tab:
         selected_id = st.selectbox("Backlog item", labels, format_func=labels.get)
         item = backlog[backlog["id"] == selected_id].iloc[0]
         sources_for_item = frame(db.source_rows(int(selected_id)))
+        release = db.pending_release(int(selected_id))
+        if release:
+            with st.expander("Record extraction quality"):
+                st.caption(f"Release {release}. This review does not change the score or send to Jira.")
+                st.write(item["issue"], item["category"])
+                with st.form(f"quality-{selected_id}"):
+                    vote = st.radio("Use the extracted issue and category as written?",
+                                    ["Yes", "No"], index=None)
+                    seconds = st.number_input("Time spent editing (seconds)", min_value=0, value=None)
+                    if st.form_submit_button("Record outcome"):
+                        if vote is None or seconds is None:
+                            st.warning("Select a decision and enter the actual edit time.")
+                        else:
+                            try:
+                                db.review_extraction(int(selected_id), vote == "Yes", seconds)
+                            except ValueError as exc:
+                                st.warning(str(exc))
+                            else:
+                                st.rerun()
         with st.form("score_form"):
             score_columns = st.columns(4)
             reach = score_columns[0].number_input("Reach", min_value=0.0, value=float(item["reach"]), step=1.0)
@@ -690,6 +709,15 @@ with quality_tab:
     )
     q4.metric("Batch speed target", "< 2 min / 50")
 
+    reviews = frame(db.review_events())
+    if not reviews.empty:
+        st.markdown("#### Extraction outcomes by release")
+        st.dataframe(reviews.groupby("release").agg(
+            reviews=("accepted", "size"), acceptance=("accepted", "mean"),
+            median_edit_seconds=("edit_seconds", "median")))
+        st.download_button("Export review outcomes", reviews.to_csv(index=False),
+                           "reviews.csv", "text/csv")
+        st.caption("Self-reported edits on reviewed items only. Compare with python -m eval.lab outcomes.")
     st.markdown("#### Measured vs. target")
     evaluation = load_results()
     eval_options = st.columns((1, 2))

@@ -139,6 +139,7 @@ Manual drag-to-reorder never creates a separate hidden priority. Moving an item 
 ---
 
 ## 🎯 Evaluation
+See the [release evaluation guide](eval/README.md) for paired replays, case traces, Gemini grading, blind human review, judge calibration and opt-in PM outcomes.
 
 Run the labeled gold-set evaluation:
 

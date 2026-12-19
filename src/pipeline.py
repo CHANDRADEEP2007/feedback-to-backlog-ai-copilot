@@ -54,7 +54,7 @@ def process_row(
         db.add_duplicate_source(match.backlog_id, row, rice, match, batch_id)
         return "duplicate"
 
-    db.create_backlog_item(feedback, base, row, batch_id)
+    db.create_backlog_item(feedback, base, row, batch_id, release=getattr(settings, "eval_release", ""))
     return "created"
 
 
