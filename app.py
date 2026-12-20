@@ -5,13 +5,20 @@ from pathlib import Path
 import pandas as pd
 import plotly.express as px
 import streamlit as st
+from streamlit_sortables import sort_items
 
+from src.architecture import ARCHITECTURE_VIEWS, render_architecture
 from src.config import Settings
 from src.database import BacklogDatabase
 from src.evaluation import load_results, run_evaluation, save_results
 from src.jira_client import JiraClient, sync_reviewed_items
 from src.pipeline import process_batch
-from src.scoring import RiceScore
+from src.priority_delta import (
+    build_current_priority_frame,
+    build_priority_delta_frame,
+    priority_insight_mode,
+)
+from src.scoring import RiceScore, confidence_after_move
 
 
 st.set_page_config(page_title="SignalStack · Feedback Copilot", page_icon="◈", layout="wide")
@@ -22,6 +29,7 @@ st.markdown(
     .stApp {background: #f6f7fb; color: #182230;}
     [data-testid="stSidebar"] {background: #111827;}
     [data-testid="stSidebar"] * {color: #f9fafb;}
+    [data-testid="stSidebar"] [data-testid="stPopoverButton"] p {color: #111827 !important;}
     [data-testid="stMetric"] {background: white; border: 1px solid #e5e7eb; border-radius: 14px; padding: 18px;}
     [data-testid="stSidebar"] [data-testid="stMetric"] {background:#1f2937;border-color:#374151;}
     [data-testid="stSidebar"] [data-testid="stMetric"] * {color:#f9fafb !important;}
@@ -30,6 +38,35 @@ st.markdown(
     .hero p {margin:0; color:#c7d2fe;}
     .badge {display:inline-block;padding:4px 10px;border-radius:99px;background:#dcfce7;color:#166534;font-size:12px;font-weight:700;}
     div[data-testid="stExpander"] {background:white;border-radius:12px;}
+    .architecture-visual {background:#fff;border:1px solid #e5e7eb;border-radius:16px;padding:18px;margin:8px 0 24px;}
+    .arch-summary {display:flex;align-items:center;gap:10px;color:#475569;font-size:14px;margin-bottom:16px;}
+    .arch-view-label {background:#e0e7ff;color:#3730a3;border-radius:999px;padding:4px 10px;font-size:12px;font-weight:700;white-space:nowrap;}
+    .arch-flow {display:grid;grid-template-columns:minmax(0,1fr) 30px minmax(0,1.25fr) 30px minmax(0,1fr) 30px minmax(0,1fr);align-items:stretch;gap:6px;}
+    .arch-stage {background:#f8fafc;border:1px solid #e2e8f0;border-radius:14px;padding:14px;min-width:0;}
+    .arch-stage-number {color:#6366f1;font-size:11px;font-weight:800;letter-spacing:.12em;}
+    .arch-stage-title {color:#0f172a;font-size:14px;font-weight:800;margin:3px 0 10px;}
+    .arch-node-list {display:flex;flex-direction:column;gap:8px;}
+    .arch-node {border-radius:10px;padding:10px;background:#fff;}
+    .arch-built {border:1px solid #86efac;box-shadow:inset 3px 0 0 #22c55e;}
+    .arch-planned {border:1px dashed #a5b4fc;background:#f5f3ff;}
+    .arch-node-heading {display:flex;align-items:flex-start;justify-content:space-between;gap:8px;}
+    .arch-node-name {color:#172033;font-size:12px;font-weight:700;line-height:1.3;}
+    .arch-node-detail {color:#64748b;font-size:11px;line-height:1.35;margin-top:4px;}
+    .arch-status {border-radius:999px;padding:2px 6px;font-size:9px;font-weight:800;text-transform:uppercase;letter-spacing:.04em;white-space:nowrap;}
+    .arch-built .arch-status {background:#dcfce7;color:#166534;}
+    .arch-planned .arch-status {background:#ede9fe;color:#5b21b6;}
+    .arch-arrow {display:flex;align-items:center;justify-content:center;color:#6366f1;font-size:24px;font-weight:800;}
+    .arch-legend {display:flex;gap:18px;flex-wrap:wrap;color:#64748b;font-size:11px;margin-top:14px;}
+    .arch-legend span {display:flex;align-items:center;gap:6px;}
+    .arch-dot {display:inline-block;width:9px;height:9px;border-radius:50%;}
+    .arch-dot-built {background:#22c55e;}
+    .arch-dot-planned {background:#8b5cf6;}
+    @media (max-width: 1000px) {
+      .arch-flow {grid-template-columns:1fr;}
+      .arch-arrow {height:20px;}
+      .arch-arrow span {transform:rotate(90deg);}
+      .arch-summary {align-items:flex-start;flex-direction:column;}
+    }
     </style>
     """,
     unsafe_allow_html=True,
@@ -56,6 +93,16 @@ st.sidebar.markdown(f"{'🟢' if settings.gemini_enabled else '⚪'} Gemini extr
 st.sidebar.markdown(f"{'🟢' if settings.jira_enabled else '⚪'} Jira sync")
 st.sidebar.markdown(f"{'🟢' if settings.semantic_dedup_active else '⚪'} Semantic dedup")
 st.sidebar.caption("Missing credentials activate safe demo mode.")
+with st.sidebar.popover("Connections · Coming soon", width="stretch"):
+    st.caption("Roadmap previews only. No source is enabled without a real integration.")
+    for connector in ("Outlook", "Teams", "Zoom", "Slack", "Intercom", "Zendesk"):
+        st.button(
+            connector,
+            key=f"connection_{connector.lower()}",
+            disabled=True,
+            help="Coming soon",
+            width="stretch",
+        )
 st.sidebar.markdown("---")
 st.sidebar.metric("Dedup threshold", f"{settings.dedup_threshold:.0f}%")
 
@@ -70,8 +117,14 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-overview_tab, ingest_tab, backlog_tab, quality_tab = st.tabs(
-    ["Overview", "Process feedback", "Backlog review", "Quality & guardrails"]
+overview_tab, ingest_tab, backlog_tab, quality_tab, architecture_tab = st.tabs(
+    [
+        "Overview",
+        "Process feedback",
+        "Backlog review",
+        "Quality & guardrails",
+        "System architecture",
+    ]
 )
 
 with overview_tab:
@@ -88,6 +141,11 @@ with overview_tab:
     columns[2].metric("Signals merged", f"{duplicate_signals:,}")
     columns[3].metric("Merge rate", f"{duplicate_rate:.1%}")
     columns[4].metric("Guardrail errors", f"{len(errors):,}")
+
+    st.caption(
+        "**System architecture** · See the dedicated tab for current-state and "
+        "target-state architecture."
+    )
 
     if backlog.empty:
         st.info("No backlog yet. Open **Process feedback** and run a batch to create the first prioritized items.")
@@ -123,29 +181,239 @@ with overview_tab:
             st.plotly_chart(chart, width="stretch")
 
         st.subheader("Priority queue")
-        display = backlog[["issue", "category", "rice_score", "occurrence_count", "status", "jira_url"]].copy()
-        display.columns = ["Issue", "Category", "RICE", "Signals", "Status", "Jira"]
+        display = backlog[["issue", "category", "rice_score", "occurrence_count", "manually_adjusted", "status", "jira_url"]].copy()
+        display["manually_adjusted"] = display["manually_adjusted"].map(
+            {1: "🟠 Manually adjusted", 0: "AI baseline"}
+        )
+        display.columns = ["Issue", "Category", "RICE", "Signals", "Priority source", "Status", "Jira"]
         st.dataframe(display.head(20), width="stretch", hide_index=True)
 
         history = frame(db.score_history_rows())
-        if not history.empty:
-            top_ids = backlog.nlargest(5, "rice_score")["id"].tolist()
-            trend = history[history["backlog_id"].isin(top_ids)].copy()
-            trend["recorded_at"] = pd.to_datetime(trend["recorded_at"], utc=True)
-            trend["event"] = trend.groupby("backlog_id").cumcount() + 1
-            trend_chart = px.line(
-                trend,
-                x="event",
-                y="rice_score",
-                color="issue",
-                markers=True,
-                title="Priority movement for the current top 5",
-                labels={"event": "Score event", "rice_score": "RICE score", "issue": "Issue"},
-                hover_data={"reason": True, "recorded_at": True, "event": True},
+        priority_delta = build_priority_delta_frame(backlog, history)
+        if priority_insight_mode(priority_delta) == "delta":
+            st.subheader("What changed in prioritization")
+            st.caption(
+                "Compares each reviewed item's latest RICE score against its previous score snapshot."
             )
-            trend_chart.update_layout(height=430, margin=dict(l=10, r=10, t=55, b=10))
-            st.plotly_chart(trend_chart, width="stretch")
-            st.caption("Each point is a creation, duplicate merge, migration snapshot, or manual review.")
+            moved_items = priority_delta[priority_delta["delta"].abs() > 1e-9]
+            if moved_items.empty:
+                insight_summary = (
+                    "The displayed reviewed items were rescored with no net RICE movement."
+                )
+            else:
+                largest_movement = moved_items.iloc[0]
+                movement_word = "increased" if largest_movement["delta"] > 0 else "decreased"
+                insight_summary = (
+                    f"{len(moved_items)} of {len(priority_delta)} displayed reviewed items changed "
+                    f"score; the largest {movement_word} by "
+                    f"{abs(float(largest_movement['delta'])):.2f} points; latest reason: "
+                    f"{largest_movement['reason']}."
+                )
+            st.markdown(f"**Insight:** {insight_summary}")
+
+            delta_chart_data = priority_delta.copy()
+            delta_chart_data["axis_issue"] = delta_chart_data["issue"].map(
+                lambda issue: issue if len(issue) <= 58 else f"{issue[:57]}…"
+            )
+            duplicate_labels = delta_chart_data["axis_issue"].duplicated(keep=False)
+            delta_chart_data.loc[duplicate_labels, "axis_issue"] += (
+                " · #" + delta_chart_data.loc[duplicate_labels, "backlog_id"].astype(str)
+            )
+            delta_chart_data["delta_label"] = delta_chart_data["delta"].map(
+                lambda value: f"{value:+.2f}"
+            )
+            delta_chart = px.bar(
+                delta_chart_data,
+                x="delta",
+                y="axis_issue",
+                orientation="h",
+                color="direction",
+                color_discrete_map={"up": "#16a34a", "flat": "#9ca3af", "down": "#dc2626"},
+                text="delta_label",
+                custom_data=[
+                    "issue",
+                    "previous_score",
+                    "current_score",
+                    "delta_label",
+                    "reason",
+                ],
+                labels={"delta": "RICE score change", "axis_issue": ""},
+            )
+            delta_chart.update_traces(
+                textposition="outside",
+                hovertemplate=(
+                    "<b>%{customdata[0]}</b><br>"
+                    "Previous score: %{customdata[1]:.2f}<br>"
+                    "Current score: %{customdata[2]:.2f}<br>"
+                    "Change: %{customdata[3]}<br>"
+                    "Reason: %{customdata[4]}<extra></extra>"
+                ),
+            )
+            flat_changes = delta_chart_data[delta_chart_data["direction"] == "flat"]
+            if not flat_changes.empty:
+                delta_chart.add_scatter(
+                    x=[0.0] * len(flat_changes),
+                    y=flat_changes["axis_issue"],
+                    mode="markers",
+                    marker={"color": "#9ca3af", "size": 10, "symbol": "diamond"},
+                    customdata=flat_changes[
+                        ["issue", "previous_score", "current_score", "delta_label", "reason"]
+                    ],
+                    hovertemplate=(
+                        "<b>%{customdata[0]}</b><br>"
+                        "Previous score: %{customdata[1]:.2f}<br>"
+                        "Current score: %{customdata[2]:.2f}<br>"
+                        "Change: %{customdata[3]}<br>"
+                        "Reason: %{customdata[4]}<extra></extra>"
+                    ),
+                    showlegend=False,
+                )
+            delta_chart.update_layout(
+                height=max(260, 70 * len(delta_chart_data) + 90),
+                showlegend=False,
+                margin=dict(l=10, r=45, t=20, b=10),
+                bargap=0.35,
+            )
+            delta_span = max(float(delta_chart_data["delta"].abs().max()), 0.5)
+            delta_chart.update_xaxes(
+                range=[-delta_span * 1.25, delta_span * 1.25],
+                zeroline=True,
+                zerolinecolor="#64748b",
+                gridcolor="#e5e7eb",
+            )
+            delta_chart.update_yaxes(
+                categoryorder="array",
+                categoryarray=delta_chart_data["axis_issue"].tolist()[::-1],
+                automargin=True,
+            )
+            st.plotly_chart(delta_chart, width="stretch")
+            st.caption("Green increases · gray unchanged · red decreases")
+
+            delta_table = priority_delta[
+                ["issue", "previous_score", "current_score", "delta", "reason"]
+            ].copy()
+            delta_table["previous_score"] = delta_table["previous_score"].map(lambda value: f"{value:.2f}")
+            delta_table["current_score"] = delta_table["current_score"].map(lambda value: f"{value:.2f}")
+            delta_table["delta"] = delta_table["delta"].map(lambda value: f"{value:+.2f}")
+            delta_table.columns = ["Issue", "Previous score", "Current score", "Delta", "Reason"]
+            st.dataframe(delta_table, width="stretch", hide_index=True)
+            st.caption(
+                "Latest score changes are shown only for items with at least one earlier score snapshot."
+            )
+        else:
+            st.subheader("Current top priorities")
+            if len(priority_delta) == 1:
+                st.caption(
+                    "Score-change history is still sparse, so this view shows the "
+                    "highest-priority backlog items based on latest scoring."
+                )
+                insight_summary = (
+                    "One reviewed item has comparable score snapshots so far; the current "
+                    "ranking remains the more useful portfolio view."
+                )
+            else:
+                st.caption(
+                    "No score changes yet, so this view shows the highest-priority backlog "
+                    "items based on latest scoring."
+                )
+                insight_summary = (
+                    "No rescored items yet; current ranking reflects the latest backlog signals "
+                    "and formula-backed RICE inputs."
+                )
+            st.markdown(f"**Insight:** {insight_summary}")
+
+            current_priorities = build_current_priority_frame(backlog)
+            current_chart_data = current_priorities.copy()
+            current_chart_data["axis_issue"] = current_chart_data["issue"].map(
+                lambda issue: issue if len(issue) <= 58 else f"{issue[:57]}…"
+            )
+            duplicate_labels = current_chart_data["axis_issue"].duplicated(keep=False)
+            current_chart_data.loc[duplicate_labels, "axis_issue"] += (
+                " · #" + current_chart_data.loc[duplicate_labels, "backlog_id"].astype(str)
+            )
+            current_chart_data["score_label"] = current_chart_data["current_score"].map(
+                lambda value: f"{value:.2f}"
+            )
+            current_chart = px.bar(
+                current_chart_data,
+                x="current_score",
+                y="axis_issue",
+                orientation="h",
+                color="current_score",
+                color_continuous_scale=["#c7d2fe", "#4f46e5"],
+                text="score_label",
+                custom_data=[
+                    "issue",
+                    "current_score",
+                    "reach",
+                    "impact",
+                    "confidence",
+                    "effort",
+                    "status",
+                ],
+                labels={"current_score": "Latest RICE score", "axis_issue": ""},
+            )
+            current_chart.update_traces(
+                textposition="outside",
+                hovertemplate=(
+                    "<b>%{customdata[0]}</b><br>"
+                    "Latest score: %{customdata[1]:.2f}<br>"
+                    "Reach: %{customdata[2]:.2f}<br>"
+                    "Impact: %{customdata[3]:.2f}<br>"
+                    "Confidence: %{customdata[4]:.0%}<br>"
+                    "Effort: %{customdata[5]:.2f}<br>"
+                    "Status: %{customdata[6]}<extra></extra>"
+                ),
+            )
+            current_score_max = max(float(current_chart_data["current_score"].max()), 1.0)
+            current_chart.update_layout(
+                height=max(300, 62 * len(current_chart_data) + 90),
+                coloraxis_showscale=False,
+                margin=dict(l=10, r=45, t=20, b=10),
+                bargap=0.3,
+            )
+            current_chart.update_xaxes(
+                range=[0, current_score_max * 1.18], gridcolor="#e5e7eb"
+            )
+            current_chart.update_yaxes(
+                categoryorder="array",
+                categoryarray=current_chart_data["axis_issue"].tolist()[::-1],
+                automargin=True,
+            )
+            st.plotly_chart(current_chart, width="stretch")
+
+            current_table = current_priorities[
+                [
+                    "issue",
+                    "current_score",
+                    "reach",
+                    "impact",
+                    "confidence",
+                    "effort",
+                    "status",
+                ]
+            ].copy()
+            for column in ["current_score", "reach", "impact", "effort"]:
+                current_table[column] = current_table[column].map(
+                    lambda value: f"{value:.2f}"
+                )
+            current_table["confidence"] = current_table["confidence"].map(
+                lambda value: f"{value:.0%}"
+            )
+            current_table.columns = [
+                "Issue",
+                "Current score",
+                "Reach",
+                "Impact",
+                "Confidence",
+                "Effort",
+                "Status",
+            ]
+            st.dataframe(current_table, width="stretch", hide_index=True)
+            st.caption(
+                "Latest score changes appear once at least two reviewed items have an earlier "
+                "score snapshot."
+            )
 
 with ingest_tab:
     st.subheader("Process a feedback batch")
@@ -203,10 +471,15 @@ with backlog_tab:
             filtered = filtered[filtered["category"].isin(selected_categories)]
         if selected_statuses:
             filtered = filtered[filtered["status"].isin(selected_statuses)]
-        review_display = filtered[["id", "issue", "category", "rice_score", "occurrence_count", "status", "jira_url"]].rename(
+        filtered = filtered.copy()
+        filtered["priority_source"] = filtered["manually_adjusted"].map(
+            {1: "🟠 Manually adjusted", 0: "AI baseline"}
+        )
+        review_display = filtered[["id", "issue", "category", "rice_score", "occurrence_count", "priority_source", "status", "jira_url"]].rename(
             columns={
                 "id": "ID", "issue": "Issue", "category": "Category", "rice_score": "RICE",
-                "occurrence_count": "Signals", "status": "Status", "jira_url": "Jira",
+                "occurrence_count": "Signals", "priority_source": "Priority source",
+                "status": "Status", "jira_url": "Jira",
             }
         )
         st.dataframe(
@@ -216,11 +489,123 @@ with backlog_tab:
             column_config={"Jira": st.column_config.LinkColumn("Jira")},
         )
 
+        st.markdown("#### Explainable manual re-rank")
+        st.caption(
+            "Drag an item, then apply the preview. Each position moved changes Confidence by "
+            "5 percentage points (bounded from 0% to 100%); Reach, Impact, and Effort never move."
+        )
+        reviewer_name = st.text_input(
+            "Reviewer name",
+            value=st.session_state.get("reviewer_name", "Product manager"),
+            key="reviewer_name",
+            help="Stored with every manual score adjustment.",
+        )
+        ordered_backlog = backlog.sort_values(["rice_score", "id"], ascending=[False, True])
+        rank_labels = []
+        label_to_id = {}
+        for row in ordered_backlog.itertuples():
+            badge = " · MANUALLY ADJUSTED" if int(row.manually_adjusted) else ""
+            label = f"#{int(row.id)} · {row.issue} · RICE {float(row.rice_score):.2f}{badge}"
+            rank_labels.append(label)
+            label_to_id[label] = int(row.id)
+        reranked_labels = sort_items(
+            rank_labels,
+            custom_style="""
+                .sortable-component {padding: 0.25rem;}
+                .sortable-item {
+                    background: #ffffff;
+                    border: 1px solid #dbe3ef;
+                    border-radius: 10px;
+                    color: #182230;
+                    margin: 0.35rem 0;
+                    padding: 0.7rem;
+                }
+            """,
+        )
+        requested_ids = [label_to_id[label] for label in reranked_labels]
+        current_ids = ordered_backlog["id"].astype(int).tolist()
+        rank_changed = requested_ids != current_ids
+        preview_rows = []
+        rerank_message = st.session_state.pop("rerank_message", None)
+        if rerank_message:
+            st.success(rerank_message)
+        if rank_changed:
+            positions = {item_id: position for position, item_id in enumerate(current_ids)}
+            backlog_by_id = {int(row.id): row for row in backlog.itertuples()}
+            projected_scores = {}
+            for new_position, item_id in enumerate(requested_ids):
+                row = backlog_by_id[item_id]
+                confidence = confidence_after_move(
+                    float(row.confidence), positions[item_id], new_position
+                )
+                rice = RiceScore(
+                    float(row.reach), float(row.impact), confidence, float(row.effort)
+                )
+                projected_scores[item_id] = rice.score
+                preview_rows.append(
+                    {
+                        "Requested rank": new_position + 1,
+                        "Issue": row.issue,
+                        "Confidence": f"{confidence:.0%}",
+                        "RICE": f"{rice.score:.2f}",
+                        "Explanation": rice.explanation,
+                    }
+                )
+            score_order = sorted(
+                requested_ids,
+                key=lambda item_id: (-projected_scores[item_id], item_id),
+            )
+            representable = score_order == requested_ids
+            st.dataframe(preview_rows, width="stretch", hide_index=True)
+            if not representable:
+                st.warning(
+                    "This drag cannot be represented by the fixed Confidence adjustment. "
+                    "Nothing will be saved because the displayed rank must always match RICE."
+                )
+            if st.button(
+                "Apply formula-backed order",
+                type="primary",
+                disabled=not representable,
+                width="stretch",
+            ):
+                result = db.apply_manual_reorder(requested_ids, reviewer_name)
+                st.session_state["rerank_message"] = (
+                    f"Updated {result['changed']} item(s) with a traceable Confidence change."
+                )
+                st.rerun()
+        else:
+            st.caption("Drag an item to preview the exact Confidence and RICE changes.")
+
         st.subheader("Review and adjust")
-        labels = {int(row.id): f"#{int(row.id)} · {row.issue}" for row in backlog.itertuples()}
+        labels = {
+            int(row.id): (
+                f"#{int(row.id)} · {row.issue}"
+                + (" · MANUALLY ADJUSTED" if int(row.manually_adjusted) else "")
+            )
+            for row in backlog.itertuples()
+        }
         selected_id = st.selectbox("Backlog item", labels, format_func=labels.get)
         item = backlog[backlog["id"] == selected_id].iloc[0]
         sources_for_item = frame(db.source_rows(int(selected_id)))
+        release = db.pending_release(int(selected_id))
+        if release:
+            with st.expander("Record extraction quality"):
+                st.caption(f"Release {release}. This review does not change the score or send to Jira.")
+                st.write(item["issue"], item["category"])
+                with st.form(f"quality-{selected_id}"):
+                    vote = st.radio("Use the extracted issue and category as written?",
+                                    ["Yes", "No"], index=None)
+                    seconds = st.number_input("Time spent editing (seconds)", min_value=0, value=None)
+                    if st.form_submit_button("Record outcome"):
+                        if vote is None or seconds is None:
+                            st.warning("Select a decision and enter the actual edit time.")
+                        else:
+                            try:
+                                db.review_extraction(int(selected_id), vote == "Yes", seconds)
+                            except ValueError as exc:
+                                st.warning(str(exc))
+                            else:
+                                st.rerun()
         with st.form("score_form"):
             score_columns = st.columns(4)
             reach = score_columns[0].number_input("Reach", min_value=0.0, value=float(item["reach"]), step=1.0)
@@ -231,9 +616,34 @@ with backlog_tab:
             st.info(f"New score: **{preview_score.score:.2f}** · {preview_score.explanation}")
             save = st.form_submit_button("Save reviewed score", type="primary")
             if save:
-                db.update_score(int(selected_id), preview_score)
+                db.update_score(int(selected_id), preview_score, reviewer_name)
                 st.success("Score updated with a traceable formula.")
                 st.rerun()
+
+        if int(item["manually_adjusted"]):
+            st.warning("🟠 Manually adjusted from the deterministic AI baseline.")
+            if st.button("Reset to AI score", width="stretch"):
+                db.reset_to_ai_score(int(selected_id), reviewer_name)
+                st.success("Original deterministic RICE inputs restored.")
+                st.rerun()
+
+        adjustment_history = frame(db.priority_adjustment_rows(int(selected_id)))
+        with st.expander(f"Adjustment audit trail ({len(adjustment_history)})"):
+            if adjustment_history.empty:
+                st.caption("No manual priority adjustments recorded for this item.")
+            else:
+                audit_display = adjustment_history[
+                    [
+                        "actor", "action", "from_position", "to_position",
+                        "old_confidence", "new_confidence", "old_rice_score",
+                        "new_rice_score", "created_at",
+                    ]
+                ].copy()
+                audit_display.columns = [
+                    "Who", "Action", "From rank", "To rank", "Old confidence",
+                    "New confidence", "Old RICE", "New RICE", "When",
+                ]
+                st.dataframe(audit_display, width="stretch", hide_index=True)
 
         sync_col, status_col = st.columns((1, 2))
         with sync_col:
@@ -299,6 +709,15 @@ with quality_tab:
     )
     q4.metric("Batch speed target", "< 2 min / 50")
 
+    reviews = frame(db.review_events())
+    if not reviews.empty:
+        st.markdown("#### Extraction outcomes by release")
+        st.dataframe(reviews.groupby("release").agg(
+            reviews=("accepted", "size"), acceptance=("accepted", "mean"),
+            median_edit_seconds=("edit_seconds", "median")))
+        st.download_button("Export review outcomes", reviews.to_csv(index=False),
+                           "reviews.csv", "text/csv")
+        st.caption("Self-reported edits on reviewed items only. Compare with python -m eval.lab outcomes.")
     st.markdown("#### Measured vs. target")
     evaluation = load_results()
     eval_options = st.columns((1, 2))
@@ -350,6 +769,7 @@ with quality_tab:
         "- Gemini must return valid structured output; failures are logged and skipped.\n"
         "- Duplicate matching uses RapidFuzz first and optional Gemini embeddings second.\n"
         "- RICE is deterministic: `(Reach × Impact × Confidence) ÷ Effort`.\n"
+        "- Manual re-ranks change Confidence only and are rejected unless recalculated RICE matches the requested order.\n"
         "- Jira sync is disabled until all credentials are configured.\n"
         "- Every backlog item retains its original source feedback."
     )
@@ -367,3 +787,17 @@ with quality_tab:
         st.dataframe(errors[["subject", "error", "created_at"]], width="stretch", hide_index=True)
     else:
         st.success("No processing errors logged.")
+
+with architecture_tab:
+    st.subheader("System architecture")
+    st.caption(
+        "See how the current MVP works today and how the target system expands it over time."
+    )
+    architecture_view = st.radio(
+        "Architecture view",
+        ARCHITECTURE_VIEWS,
+        index=0,
+        horizontal=True,
+        label_visibility="collapsed",
+    )
+    st.markdown(render_architecture(architecture_view), unsafe_allow_html=True)

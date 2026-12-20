@@ -44,6 +44,7 @@ class Settings:
     jira_email: str = _secret("JIRA_EMAIL")
     jira_api_token: str = _secret("JIRA_API_TOKEN")
     jira_project_key: str = _secret("JIRA_PROJECT_KEY")
+    eval_release: str = _secret("EVAL_RELEASE").strip()
     jira_issue_type: str = _secret("JIRA_ISSUE_TYPE", "Task")
 
     @property
