@@ -3,7 +3,7 @@ streamlit-sortables>=0.3.1,<0.4
 # Streamlit's broad transitive range accepts Starlette 0.41, which lacks APIs
 # used by current Streamlit releases and can cause an import-time crash.
 starlette>=0.47,<0.53
-pandas>=2.2,<3
+pandas>=3.0.3,<4
 plotly>=6.9.0,<7
 rapidfuzz>=3.10,<4
 requests>=2.32,<3
