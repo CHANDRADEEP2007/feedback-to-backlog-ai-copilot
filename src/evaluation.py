@@ -28,19 +28,21 @@ def _ratio(numerator: int, denominator: int, empty: float = 0.0) -> float:
 def _evaluate_dedup(rows: list[dict[str, object]], matcher) -> ClassificationMetrics:
     representatives: list[dict[str, object]] = []
     seen_groups: set[str] = set()
+    targets: dict[int, str] = {}
     tp = fp = fn = 0
     for index, row in enumerate(rows, start=1):
         group = str(row["duplicate_group"])
         actual_duplicate = group in seen_groups
         match = matcher(str(row["expected_issue"]), representatives)
         predicted_duplicate = match is not None
-        if predicted_duplicate and actual_duplicate:
+        if match is not None and targets[match.backlog_id] == group:
             tp += 1
-        elif predicted_duplicate and not actual_duplicate:
-            fp += 1
-        elif actual_duplicate and not predicted_duplicate:
-            fn += 1
+        else:
+            # Linking to the wrong item both pollutes it and misses the intended link.
+            fp += int(predicted_duplicate)
+            fn += int(actual_duplicate)
         if not predicted_duplicate:
+            targets[index] = group
             representatives.append({"id": index, "issue": str(row["expected_issue"])})
         seen_groups.add(group)
     return ClassificationMetrics(
@@ -53,6 +55,8 @@ def _evaluate_dedup(rows: list[dict[str, object]], matcher) -> ClassificationMet
 
 
 def run_evaluation(settings, use_gemini: bool = False) -> dict[str, object]:
+    if use_gemini and not settings.gemini_api_key:
+        raise ValueError("Gemini extraction requires a configured key")
     data = pd.read_csv(settings.gold_set_path).fillna("")
     rows = data.to_dict("records")
     correct = 0

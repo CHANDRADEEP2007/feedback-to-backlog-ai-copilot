@@ -17,3 +17,6 @@ feedback_backlog.db
 *.db-shm
 *.db-wal
 *.log
+
+# Private release traces, annotations and outcome exports
+.eval-lab/
